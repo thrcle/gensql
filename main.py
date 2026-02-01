@@ -58,9 +58,12 @@ MODE = FEW_SHOT_COMPLETION
 MAX_SCHEMAS = 30
 MAX_COLUMNS = 200
 
+# 테이블 검색시 확장 범위 (n배수) 
 SCHEMA_SCALE = 4
+# 컬럼 검색시 확장 범위 (n배수)
 COLUMN_SCALE = 6
 
+# 허용 반복 횟수
 MAX_ITER = 5
 
 # METHOD = 'full_db'
@@ -154,7 +157,9 @@ def possibly_temp_table(name: str):
     return name.startswith('t') and name[1:].isnumeric()
 
 
+
 def infer_schemas_based_on_sql(sql: str, schema: list=None) -> Tuple[List[str], Dict[str, List[str]]]:
+# SQL 쿼리에서 사용된 테이블과 컬럼 추출
     referenced_columns = get_tables_and_columns(sql, schemas=schema)
     referenced_columns = {
         tbl_name: columns
@@ -367,7 +372,7 @@ class LLMClient:
 
 
 class SingleDBColumnRetriever:
-    
+    # 컬럼 수준 semantic search
     def __init__(self, global_retriever: 'Retriever', col_schema):
         self.global_retriever = global_retriever
         self.lock = global_retriever.lock
@@ -400,7 +405,7 @@ class SingleDBColumnRetriever:
 
 
 class SingleDBTableRetriever:
-    
+    # 테이블 수준 semantic search
     def __init__(self, global_retriever: 'Retriever', schema, descriptions):
         self.global_retriever = global_retriever
         self.lock = global_retriever.lock
@@ -486,7 +491,9 @@ class ExampleRetriever:
 
 
 class Retriever:
-
+# 데이터베이스 스키마 로드(모든 DB의 테이블/컬럼 정보 수집)
+# 임베딩 생성: SentenceTransformer로 모든 테이블/컬럼 벡터화
+# few-shot 예제 로드: 학습 데이터에서 예제 질문-SQL쌍 로드 
     def __init__(self,
                  sbert_model_path: str='./pretrained/bge-large-en-v1.5',
                 #  sbert_model_path: str='./pretrained/bge-base-en-v1.5',
@@ -546,8 +553,10 @@ class Retriever:
             self.col_schema[db_name] = col_schema
             self.column_retriever[db_name] = SingleDBColumnRetriever(self, col_schema)
             self.table_retriever[db_name] = SingleDBTableRetriever(self, schema, self.descriptions.get(db_name, {}))
-
+        
+        # 컬럼 임베딩
         self.column_corpus_embeddings = self.embedder.encode(self.column_corpus, normalize_embeddings=True, convert_to_tensor=True, show_progress_bar=True)
+        # 테이블 임베딩
         self.table_corpus_embeddings = self.embedder.encode(self.table_corpus, normalize_embeddings=True, convert_to_tensor=True, show_progress_bar=True)
 
         self.example_retriever = ExampleRetriever(self, training_set_paths)
@@ -656,7 +665,10 @@ def prepare_sql_generation(client: LLMClient, retriever: Retriever, mode: str, q
     return examples, generate_sql
 
 
+# primary key와 foriegn key를 자동 추가 : 한 테이블만 검색되어도, FK로 연결된 다른 테이블이 있으면 자동으로 JOIN 가능하게 만들어줌
+# 테이블 간 관계를 연결해 최종 스키마 생성 
 def convert_retrieved_columns_to_table_schemas(retriever: Retriever, r: dict, retrieved_columns, enable_comment=True, enable_values=True):
+    # 각 테이블의 PK와 FK 정보를 미리 추출
     pks = {}
     pks_orig = {}
     fks = {}
@@ -682,7 +694,7 @@ def convert_retrieved_columns_to_table_schemas(retriever: Retriever, r: dict, re
             # f"{comment} Examples: {', '.join([repr(v) for v in values])}"
             format_comment(comment, values, enable_comment, enable_values)
         )
-
+    # Semantic Search로 찾은 컬럼들로 스키마 시작
     schemas = {}
     descriptions = {}
     for _, _, (table_name, column_name, column_type, comment, values), _ in retrieved_columns:
@@ -704,13 +716,14 @@ def convert_retrieved_columns_to_table_schemas(retriever: Retriever, r: dict, re
             schemas[t].append(c)
             descriptions[t][k] = d
             schema_columns[t.lower()].add(k)
-    
+    # FK 관계 자동연결 
     valid_fks = {}
     for t in schemas:
         for k in pks[t.lower()]:
             add_column_to_table_if_not_exists(t, k)
         valid_fks[t] = []
         for fk in fks[t.lower()]:
+            # FK가 참조하는 테이블이 schemas에 있는지 확인
             if fk['ref'] in schema_columns:
                 ref_table = None
                 for tn in schemas:
@@ -718,6 +731,7 @@ def convert_retrieved_columns_to_table_schemas(retriever: Retriever, r: dict, re
                         ref_table = tn
                         break
                 assert ref_table is not None
+                 # FK 컬럼 추가 (현재 테이블)
                 for k in fk['fk']:
                     add_column_to_table_if_not_exists(t, k)
                 for k in fk['ref_key']:
@@ -738,6 +752,8 @@ def add_usage_inplace(a: dict, b: Optional[dict]):
         a[k] += b[k]
 
 
+# 스키마 그라운딩 방법 
+# 1) 전체 DB 스키마 사용
 def process_record_full_db(client: LLMClient, retriever: Retriever, r: dict, mode: str):
     start_time = time.time()
 
@@ -781,6 +797,7 @@ def process_record_full_db(client: LLMClient, retriever: Retriever, r: dict, mod
 
 
 def process_record_retrieve_tables_based_on_question(client: LLMClient, retriever: Retriever, r: dict, mode: str):
+# 질문 기반 테이블 검색 
     start_time = time.time()
     
     examples, generate_sql = prepare_sql_generation(client, retriever, mode, r['question'])
@@ -833,11 +850,20 @@ def process_record_retrieve_tables_based_on_question(client: LLMClient, retrieve
     }
 
 
-def process_record_generate_then_retrieve_repeat_column(client: LLMClient, retriever: Retriever, r: dict, mode: str):
-    start_time = time.time()
+def process_record_generate_then_retrieve_repeat_column(client: LLMClient, retriever: Retriever, r: dict, mode: str):    
+    # 1단계: 스키마 없이 초기 SQL 생성
+    # 2단계: 생성된 SQL에서 사용된 테이블/컬럼 추출
+    # 3단계: Semantic Search로 관련 컬럼 검색
+    #    - 질문 + 추출된 스키마로 검색 쿼리 구성
+    #    - TOP-K 테이블 검색 (MAX_SCHEMAS=30)
+    #    - 각 테이블에서 관련 컬럼 검색 (MAX_COLUMNS=200)
+    # 4단계: 검색된 스키마로 SQL 재생성
+    # 5단계: 수렴할 때까지 반복 (MAX_ITER=5)  :: 생성->검색->반복
+    #     start_time = time.time()
 
     examples, generate_sql = prepare_sql_generation(client, retriever, mode, r['question'])
 
+    # 1단계. 초기 SQL 생성 (스키마 없음): 데이터베이스 스키마 정보 없이 질문만으로 SQL 생성. LLM이 질문을 기반으로 필요할 것으로 예상되는 테이블/컬럼 추측
     infer_sql, usage = generate_sql()
     previous_retrieve_columns = set()
     stop_reason = 'max_iteration'
@@ -848,22 +874,28 @@ def process_record_generate_then_retrieve_repeat_column(client: LLMClient, retri
     }]
     for round_id in range(MAX_ITER):
         search_query = 'Question:' + r['question']
+        # 생성된 SQL에서 스키마 추출 
         try:
+            #  SQL에서 스키마 추출
             schemas, referenced_columns = infer_schemas_based_on_sql(infer_sql, schema=(retriever.dbs[get_database_name(r['db_id'])] if round_id > 0 else None))
             n = len(schemas)
             if n == 0:
                 raise ValueError('empty schemas')
+            # 검색 쿼리 구성 
             search_query += '\nSchema:' + ';'.join(schemas)
         except Exception as e:
             print(e)
             schemas = None
             n = MAX_SCHEMAS
             referenced_columns = None
-        
+
+    # 3단계. semantic search로 관련 컬럼 검색 
+        #3-1. 모든 컬럼 검색
         retrieve_all_columns_based_on_infer_schema = retriever.column_retriever[get_database_name(r['db_id'])] \
             .batch_search_schemas([search_query], len(retriever.column_retriever[get_database_name(r['db_id'])].corpus))[0]
 
         if schemas is not None:
+            # 3-2. 테이블 수준 필터링
             n = min(n*SCHEMA_SCALE, MAX_SCHEMAS)
             retrieve_schemas_based_on_infer_schema = retriever.table_retriever[get_database_name(r['db_id'])] \
                 .batch_search_schemas([search_query], n)[0]
@@ -897,10 +929,12 @@ def process_record_generate_then_retrieve_repeat_column(client: LLMClient, retri
         retrieve_schemas_based_on_infer_schema = convert_retrieved_columns_to_table_schemas(retriever, r, retrieve_columns_based_on_infer_schema)
         
         current_retrieve_columns = set([name.lower() for name, _, _, _ in retrieve_columns_based_on_infer_schema])
+    # 6단계. 수렴 확인 및 반복 : 이전 검색된 컬럼과 현재 검색된 컬럼이 동일하면 중지
         if current_retrieve_columns == previous_retrieve_columns:
             stop_reason = 'early_stopping'
             break
         concat_schemas = retrieve_schemas_based_on_infer_schema
+    # 5단계. 검색된 스키마로 SQL 재생성 : 검색된 완전한 스키마를 컨텍스트로 제공, 이전 sql도 참고해 개선된 sql 생성
         infer_sql, usage, current_examples = generate_sql(concat_schemas, infer_sql)
         
         if ENABLE_SQL_POST_PROCESS:
@@ -937,11 +971,14 @@ def process_record_generate_then_retrieve_repeat_column(client: LLMClient, retri
 
 def process_record(client: LLMClient, retriever: Retriever, r: dict):
     if GEN_MODE == SQL_MODE:
-        if METHOD == 'full_db':
+        if METHOD == 'full_db': 
+        # 전체 데이터베이스 스키마를 LLM에 제공. 간단하지만 스키마가 큰 경우 비효율적
             func = process_record_full_db
         elif METHOD == 'q_table':
+        # 질문과 가장 유사한 테이블들 검색. 해당 테이블의 모든 컬럼 포함
             func = process_record_retrieve_tables_based_on_question
         elif METHOD == 'gtrr_column':
+        # 현재 적용된 방식.     
             func = process_record_generate_then_retrieve_repeat_column
         else:
             raise ValueError(f'invalid METHOD: {METHOD}')
